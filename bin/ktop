@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+mode=pods; host=''; json=false
+while [ "$#" -gt 0 ]; do
+ case "$1" in
+ --version) echo 'ktop 0.2.0'; exit 0;;
+ -h|--help) echo 'Usage: ktop [node-substring] [--json] [--nodes|--pending|--missing-requests|--overcommit|--throttling|--capacity|--check|--recommend]'; exit 0;;
+ --json) json=true;;
+ --nodes|--pending|--missing-requests|--overcommit|--throttling|--capacity|--check|--recommend) mode=${1#--};;
+ -*) echo "Unknown option: $1" >&2; exit 2;;
+ *) host=$1;; esac; shift
+done
+for c in kubectl jq; do command -v "$c" >/dev/null || { echo "Missing dependency: $c" >&2; exit 1; }; done
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/ktop.XXXXXXXX"); trap 'rm -rf "$tmp"' EXIT
+kubectl get pods -A -o json > "$tmp/pods"
+if [[ $mode == nodes || $mode == capacity || $mode == overcommit ]]; then kubectl get nodes -o json > "$tmp/nodes"; else echo '{"items":[]}' > "$tmp/nodes"; fi
+for resource in pods nodes; do
+ echo '{"items":[]}' > "$tmp/$resource.metrics"
+ if [[ $mode == pods || $mode == recommend || $mode == nodes || $mode == capacity || $mode == overcommit ]]; then
+  if ! kubectl get --raw "/apis/metrics.k8s.io/v1beta1/$resource" > "$tmp/metrics.tmp"; then echo "Warning: $resource metrics unavailable" >&2; else mv "$tmp/metrics.tmp" "$tmp/$resource.metrics"; fi
+ fi
+done
+echo '[]' > "$tmp/throttle"
+if [[ $mode == throttling ]]; then
+ : "${KTOP_PROMETHEUS_URL:?Set KTOP_PROMETHEUS_URL to a reachable Prometheus base URL}"
+ command -v curl >/dev/null || { echo 'Missing curl' >&2; exit 1; }
+ curl -fsS --max-time 30 --get "${KTOP_PROMETHEUS_URL%/}/api/v1/query" --data-urlencode 'query=100 * sum by(namespace,pod,container)(rate(container_cpu_cfs_throttled_periods_total{container!="",container!="POD"}[5m])) / sum by(namespace,pod,container)(rate(container_cpu_cfs_periods_total{container!="",container!="POD"}[5m]))' | jq -e 'if .status=="success" then .data.result else error("Prometheus query failed") end' > "$tmp/throttle"
+fi
+jq -n --arg mode "$mode" --arg host "$host" --slurpfile p "$tmp/pods" --slurpfile n "$tmp/nodes" --slurpfile pm "$tmp/pods.metrics" --slurpfile nm "$tmp/nodes.metrics" --slurpfile th "$tmp/throttle" '
+def qty($kind): if .==null then 0 else tostring | capture("^(?<v>[+-]?[0-9]*\\.?[0-9]+(?:[eE][+-]?[0-9]+)?)(?<s>[a-zA-Z]*)$") | (.v|tonumber) * ({"":1,n:1e-9,u:1e-6,m:0.001,k:1000,K:1000,M:1e6,G:1e9,T:1e12,P:1e15,E:1e18,Ki:1024,Mi:1048576,Gi:1073741824,Ti:1099511627776,Pi:1125899906842624,Ei:1152921504606846976}[.s] // error("unknown quantity")) * (if $kind=="cpu" then 1000 else 1/1048576 end) end;
+def sumq($arr;$field;$kind): [$arr[] | .resources[$field][$kind] | qty($kind)] | add // 0;
+def req($kind): . as $p | if .spec.resources.requests[$kind]!=null then (.spec.resources.requests[$kind]|qty($kind)) else reduce (.spec.initContainers // [])[] as $i ({side:0,peak:0}; ($i.resources.requests[$kind]|qty($kind)) as $v | if $i.restartPolicy=="Always" then .side += $v | .peak=([.peak,.side]|max) else .peak=([.peak,.side+$v]|max) end) | ([.peak,.side+sumq($p.spec.containers;"requests";$kind)]|max) end + ($p.spec.overhead[$kind]|qty($kind));
+def active: .status.phase != "Succeeded" and .status.phase != "Failed";
+def matchhost: ($host=="" or contains($host));
+def key: [.metadata.namespace,.metadata.name]|join("/");
+def missing: [.spec.containers[],(.spec.initContainers // [])[] | select(.resources.requests.cpu==null or .resources.requests.memory==null) | {container:.name,cpu_missing:(.resources.requests.cpu==null),memory_missing:(.resources.requests.memory==null)}];
+def usage($m;$k): if $m==null then null else [$m.containers[].usage[$k]|qty($k)]|add // 0 end;
+def round2: if .==null then null else (. * 100|round)/100 end;
+($pm[0].items|map({key:key,value:.})|from_entries) as $metrics |
+($p[0].items|map(select(active))) as $all |
+($all|map(select((.spec.nodeName // "")|matchhost))) as $pods |
+($pods|map(. as $x | $metrics[key] as $m | {namespace:.metadata.namespace,pod:.metadata.name,node:(.spec.nodeName // "unscheduled"),cpu_used_m:usage($m;"cpu"),cpu_request_m:req("cpu"),cpu_limit_m:sumq(.spec.containers;"limits";"cpu"),memory_used_mi:usage($m;"memory"),memory_request_mi:req("memory"),memory_limit_mi:sumq(.spec.containers;"limits";"memory"),missing:missing,unlimited_cpu:([.spec.containers[]|select(.resources.limits.cpu==null)]|length),unlimited_memory:([.spec.containers[]|select(.resources.limits.memory==null)]|length)})) as $rows |
+if $mode=="pods" then {rows:($rows|sort_by(-(.cpu_used_m // -1))|map(del(.missing,.unlimited_cpu,.unlimited_memory))),totals:({pods:($rows|length),metrics_pods:([$rows[]|select(.cpu_used_m!=null)]|length)} + (reduce ["cpu_used_m","cpu_request_m","cpu_limit_m","memory_used_mi","memory_request_mi","memory_limit_mi"][] as $k ({}; .[$k]=([$rows[][$k]|select(.!=null)]|if length==0 then null else add end))))}
+elif $mode=="pending" then {rows:[$pods[]|select(.status.phase=="Pending")|{namespace:.metadata.namespace,pod:.metadata.name,node:(.spec.nodeName // "unscheduled"),reason:([.status.conditions[]?|select(.type=="PodScheduled" and .status=="False")|.reason]|first // .status.reason // "Pending"),message:([.status.conditions[]?|select(.type=="PodScheduled" and .status=="False")|.message]|first // .status.message // "No scheduling message")} ]}
+elif $mode=="missing-requests" then {rows:[$rows[]|. as $r|.missing[]|{namespace:$r.namespace,pod:$r.pod,node:$r.node}+.]}
+elif $mode=="check" then {rows:[$rows[]|select((.missing|length)>0 or .unlimited_cpu>0 or .unlimited_memory>0)|{namespace,pod,node,missing_request_containers:(.missing|length),unlimited_cpu,unlimited_memory}]}
+elif $mode=="recommend" then {rows:[$rows[]|{namespace,pod,node,cpu_request_m,memory_request_mi,cpu_used_m,memory_used_mi,advice:(if .cpu_used_m==null then "No metrics" elif (.missing|length)>0 then "Review missing requests using historical peaks" elif .cpu_used_m > .cpu_request_m or .memory_used_mi > .memory_request_mi then "Review request increase using historical peaks" elif .cpu_used_m < .cpu_request_m/4 then "Review CPU request using historical peaks" else "Collect historical metrics before resizing" end)}]}
+elif $mode=="throttling" then {rows:[$th[0][]|. as $t|$pods[]|select(.metadata.namespace==$t.metric.namespace and .metadata.name==$t.metric.pod)|{namespace:.metadata.namespace,pod:.metadata.name,node:.spec.nodeName,container:$t.metric.container,throttled_period_percent:($t.value[1]|try tonumber catch null)}]}
+else {rows:[$n[0].items[]|select(.metadata.name|matchhost)|. as $node|.metadata.name as $name|[$all[]|select(.spec.nodeName==$name)] as $np|[$nm[0].items[]|select(.metadata.name==$name)][0] as $m|{node:$name,cpu_capacity_m:(.status.capacity.cpu|qty("cpu")),memory_capacity_mi:(.status.capacity.memory|qty("memory")),cpu_allocatable_m:(.status.allocatable.cpu|qty("cpu")),memory_allocatable_mi:(.status.allocatable.memory|qty("memory")),cpu_used_m:(if $m then $m.usage.cpu|qty("cpu") else null end),memory_used_mi:(if $m then $m.usage.memory|qty("memory") else null end),cpu_request_m:([$np[]|req("cpu")]|add // 0),memory_request_mi:([$np[]|req("memory")]|add // 0),cpu_limit_m:([$np[]|sumq(.spec.containers;"limits";"cpu")]|add // 0),memory_limit_mi:([$np[]|sumq(.spec.containers;"limits";"memory")]|add // 0)}|. + {cpu_available_m:(.cpu_allocatable_m-.cpu_request_m),memory_available_mi:(.memory_allocatable_mi-.memory_request_mi),cpu_limit_percent:(if .cpu_allocatable_m>0 then 100*.cpu_limit_m/.cpu_allocatable_m else null end),memory_limit_percent:(if .memory_allocatable_mi>0 then 100*.memory_limit_mi/.memory_allocatable_mi else null end)}|if $mode=="capacity" then {node,cpu_allocatable_m,cpu_request_m,cpu_available_m,memory_allocatable_mi,memory_request_mi,memory_available_mi} elif $mode=="overcommit" then {node,cpu_allocatable_m,cpu_limit_m,cpu_limit_percent,memory_allocatable_mi,memory_limit_mi,memory_limit_percent} else . end]}
+end | walk(if type=="number" then round2 else . end) | .+{mode:$mode,node_filter:$host}
+' > "$tmp/result"
+if $json; then cat "$tmp/result"; else
+ jq -r 'if (.rows|length)==0 then "No matching records" else (.rows[0]|keys_unsorted) as $k | ($k|map(ascii_upcase)|@tsv), (.rows[]|[.[$k[]]|if .==null then "N/A" else tostring end]|@tsv) end' "$tmp/result" | awk -F '\t' '{for(i=1;i<=NF;i++){a[NR,i]=$i;if(length($i)>w[i])w[i]=length($i)}; if(NF>n)n=NF} END{for(r=1;r<=NR;r++){for(i=1;i<=n;i++)printf "%-*s  ",w[i],a[r,i];print ""}}'
+ jq -r '.totals // empty | "TOTAL: " + (to_entries|map("\(.key)=\(.value)")|join("  "))' "$tmp/result"
+fi
