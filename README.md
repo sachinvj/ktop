@@ -58,7 +58,7 @@ CPU values are millicores, memory values MiB. N/A means missing metrics, not zer
 
 
 ## Author & Support
-For support, questions, or help using this Terraform OCI OKE module, please contact:
+For support, questions, please contact:
 
 **Sachin Sharma**  
 Linux & Cloud Infrastructure Architect  
