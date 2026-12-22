@@ -56,4 +56,15 @@ CPU values are millicores, memory values MiB. N/A means missing metrics, not zer
 
 `bash tests/test-ktop.sh` uses mocked API and Prometheus responses. GitHub Actions runs on Linux and macOS. Native RHEL/macOS and live-cluster validation are still required.
 
+
+## Author & Support
+For support, questions, or help using this Terraform OCI OKE module, please contact:
+
+**Sachin Sharma**  
+Linux & Cloud Infrastructure Architect  
+Email: [sacn_sharma@yahoo.com](mailto:sacn_sharma@yahoo.com)  
+LinkedIn https://www.linkedin.com/in/sachin-sharma-71542a1b7/  
+[![LinkedIn](https://img.shields.io/badge/LinkedIn-Connect-0077B5?style=for-the-badge&logo=linkedin&logoColor=white)](https://www.linkedin.com/in/sachin-sharma-71542a1b7/)
+
+
 MIT license.
